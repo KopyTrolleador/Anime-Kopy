@@ -16,21 +16,47 @@ function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = fal
 
 /* ---------- API con cola (Jikan limita ~3 req/s) ---------- */
 let chain = Promise.resolve();
+async function fetchT(url, opts, ms = 12000) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  try { return await fetch(url, Object.assign({ signal: c.signal }, opts)); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? 'Tiempo de espera agotado' : 'Sin conexión con el servidor'); }
+  finally { clearTimeout(t); }
+}
 function api(path) {
   const run = async () => {
     for (let i = 0; i < 3; i++) {
-      const r = await fetch(API + path);
+      const r = await fetchT(API + path);
       if (r.status === 429) { await sleep(1200); continue; }
-      if (!r.ok) throw new Error('Error ' + r.status);
+      if (!r.ok) throw new Error('Jikan respondió ' + r.status);
       await sleep(380);
       return r.json();
     }
-    throw new Error('Límite de la API, intenta de nuevo');
+    throw new Error('Jikan está saturado');
   };
   const p = chain.then(run);
   chain = p.catch(() => {});
   return p;
 }
+
+/* ---------- Respaldo: AniList (se usa si Jikan falla) ---------- */
+async function anilist(query, variables) {
+  const r = await fetchT('https://graphql.anilist.co', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ query, variables })
+  });
+  if (!r.ok) throw new Error('AniList respondió ' + r.status);
+  const j = await r.json();
+  if (j.errors) throw new Error(j.errors[0].message);
+  return j.data;
+}
+const ALF = 'idMal title{romaji english} coverImage{large} episodes format seasonYear averageScore';
+const fromAL = m => ({
+  mal_id: m.idMal, title: m.title.english || m.title.romaji,
+  images: { jpg: { large_image_url: m.coverImage?.large } },
+  episodes: m.episodes, type: m.format, year: m.seasonYear, score: m.averageScore ? m.averageScore / 10 : null
+});
+const alList = arr => arr.filter(x => x.idMal).map(fromAL);
 function remember(a) {
   const m = {
     id: a.mal_id, title: a.title_english || a.title,
@@ -61,20 +87,38 @@ async function home(v) {
     .map(([id]) => db.meta[id]).filter(Boolean).slice(0, 15);
   const favs = Object.keys(db.favorites).map(id => db.meta[id]).filter(Boolean);
   v.innerHTML = rowOf('Continuar viendo', cont) + rowOf('Mis favoritos', favs) + '<div id="remote"><p class="muted pad">Cargando catálogo…</p></div>';
+  let air, pop, why = '';
   try {
-    const air = await api('/top/anime?filter=airing&limit=20&sfw=true');
-    const pop = await api('/top/anime?filter=bypopularity&limit=20&sfw=true');
+    air = (await api('/top/anime?filter=airing&limit=20&sfw=true')).data;
+    pop = (await api('/top/anime?filter=bypopularity&limit=20&sfw=true')).data;
+  } catch (e) {
+    why = e.message;
+    try {
+      const d = await anilist(`query{a:Page(perPage:20){media(type:ANIME,status:RELEASING,sort:POPULARITY_DESC,isAdult:false){${ALF}}} b:Page(perPage:20){media(type:ANIME,sort:POPULARITY_DESC,isAdult:false){${ALF}}}}`);
+      air = alList(d.a.media); pop = alList(d.b.media);
+    } catch (e2) { why += ' / ' + e2.message; }
+  }
+  const box = $('#remote'); if (!box) return;
+  if (air && pop) {
+    box.innerHTML = rowOf('En emisión', air.map(remember)) + rowOf('Populares', pop.map(remember));
     save();
-    $('#remote').innerHTML = rowOf('En emisión', air.data.map(remember)) + rowOf('Populares', pop.data.map(remember));
-    save();
-  } catch (e) { $('#remote').innerHTML = `<p class="pad err">No se pudo cargar el catálogo (${esc(e.message)}). Tu lista y progreso siguen disponibles.</p>`; }
+  } else {
+    box.innerHTML = `<p class="pad err">No se pudo cargar el catálogo: ${esc(why)}.<br>Revisa que tengas internet y toca Reintentar. Tu lista y progreso siguen disponibles.</p>
+      <div class="pad"><button class="btn p" id="retry">Reintentar</button></div>`;
+    $('#retry').onclick = () => route();
+  }
 }
 
 async function search(v, q) {
   $('#q').value = q;
   if (!q) { v.innerHTML = '<p class="pad muted">Escribe el nombre de un anime.</p>'; return; }
-  const r = await api(`/anime?q=${encodeURIComponent(q)}&limit=24&sfw=true&order_by=popularity`);
-  const items = r.data.map(remember); save();
+  let list;
+  try { list = (await api(`/anime?q=${encodeURIComponent(q)}&limit=24&sfw=true&order_by=popularity`)).data; }
+  catch (e) {
+    const d = await anilist(`query($q:String){Page(perPage:24){media(type:ANIME,search:$q,isAdult:false,sort:SEARCH_MATCH){${ALF}}}}`, { q });
+    list = alList(d.Page.media);
+  }
+  const items = list.map(remember); save();
   v.innerHTML = `<h2>Resultados para “${esc(q)}”</h2>` + (items.length ? `<div class="grid">${items.map(card).join('')}</div>` : '<p class="pad muted">Sin resultados.</p>');
 }
 
@@ -101,8 +145,15 @@ function historyView(v) {
 /* ---------- Detalle ---------- */
 let cur = null; // {id, ep}
 async function detail(v, id) {
-  const r = await api('/anime/' + id);
-  const a = r.data, m = remember(a); save();
+  let a, nextEp = null;
+  try { a = (await api('/anime/' + id)).data; }
+  catch (e) {
+    const d = await anilist(`query($id:Int){Media(idMal:$id,type:ANIME){${ALF} description genres nextAiringEpisode{episode}}}`, { id });
+    const x = d.Media; if (!x) throw e;
+    a = Object.assign(fromAL(x), { synopsis: (x.description || '').replace(/<[^>]*>/g, ''), genres: (x.genres || []).map(name => ({ name })) });
+    nextEp = x.nextAiringEpisode ? x.nextAiringEpisode.episode - 1 : null;
+  }
+  const m = remember(a); save();
   const genres = (a.genres || []).map(g => `<span class="chip">${esc(g.name)}</span>`).join('');
   const t = encodeURIComponent(m.title);
   let eps = [], page = 1, hasMore = true;
@@ -151,7 +202,8 @@ async function detail(v, id) {
       r.data.forEach(e => eps.push({ n: e.mal_id, title: e.title || 'Episodio ' + e.mal_id }));
       hasMore = !!r.pagination?.has_next_page; page++;
     } catch (e) { hasMore = false; }
-    if (!eps.length && m.eps) for (let i = 1; i <= m.eps; i++) eps.push({ n: i, title: 'Episodio ' + i });
+    const count = m.eps || nextEp || 0;
+    if (!eps.length && count) for (let i = 1; i <= count; i++) eps.push({ n: i, title: 'Episodio ' + i });
     draw();
   }
   draw();
