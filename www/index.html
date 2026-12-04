@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0b10">
+<title>MiAnime</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="logo" href="#/">Mi<b>Anime</b></a>
+  <form id="sf" class="sf">
+    <input id="q" type="search" placeholder="Buscar anime…" autocomplete="off">
+  </form>
+</header>
+
+<main id="view"></main>
+
+<nav class="bottom">
+  <a data-nav="" href="#/"><i>⌂</i>Inicio</a>
+  <a data-nav="list" href="#/list"><i>♥</i>Mi lista</a>
+  <a data-nav="history" href="#/history"><i>◷</i>Historial</a>
+  <a data-nav="settings" href="#/settings"><i>⚙</i>Ajustes</a>
+</nav>
+
+<input id="file" type="file" accept="video/*" hidden>
+<input id="importfile" type="file" accept="application/json,.json" hidden>
+
+<div id="player" hidden>
+  <div class="phead"><span id="ptitle"></span><button id="pclose">✕ Cerrar</button></div>
+  <video id="video" controls playsinline></video>
+</div>
+
+<div id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
